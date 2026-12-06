@@ -252,6 +252,7 @@ final class DNAPeripheralDriver: @unchecked Sendable {
 
     func didUpdateNotificationState(
         for characteristic: DNACharacteristicID,
+        isNotifying: Bool,
         error: (any Error)?
     ) {
         assertOnQueue()
@@ -263,6 +264,11 @@ final class DNAPeripheralDriver: @unchecked Sendable {
             fail(.notificationSetupFailed(error.localizedDescription))
             return
         }
+
+        // An error-free "off" state is not a confirmation of our enable: it can
+        // only be the answer to an earlier disable. Keep waiting; the request
+        // still times out if the enable is never confirmed.
+        guard isNotifying else { return }
 
         complete { $0 == .enableNotifications(characteristic) }
     }

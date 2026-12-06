@@ -119,6 +119,26 @@ final class DNASensorSessionTests: XCTestCase {
         XCTAssertNil(session.latestReading)
     }
 
+    func testStaleNotificationOffStateDoesNotConfirmTheEnable() async throws {
+        let session = makeSession(operationTimeout: .milliseconds(100))
+        let fake = FakePeripheral(queue: queue)
+        fake.notificationResponse = .silent
+        let recorder = EventRecorder(session.events)
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        let enabling = await waitUntil {
+            fake.calls.contains(.enableNotifications(FakePeripheral.measurement))
+        }
+        XCTAssertTrue(enabling)
+
+        // An error-free "off" answer, as left over from an earlier disable.
+        fake.answerNotificationState(FakePeripheral.measurementID, isNotifying: false)
+
+        let failed = await waitUntil { !session.isAttached }
+        XCTAssertTrue(failed, "an off state was taken as confirmation")
+        try await assertFailureEvents(recorder, error: .notificationSetupTimedOut)
+    }
+
     func testNotificationErrorFailsAttach() async throws {
         let session = makeSession()
         let fake = FakePeripheral(queue: queue)
@@ -666,9 +686,16 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     }
 
     /// Delivers a notification-state callback as if CoreBluetooth had queued it.
-    func answerNotificationState(_ characteristic: DNACharacteristicID) {
+    func answerNotificationState(
+        _ characteristic: DNACharacteristicID,
+        isNotifying: Bool = true
+    ) {
         queue.async { [self] in
-            driver?.didUpdateNotificationState(for: characteristic, error: nil)
+            driver?.didUpdateNotificationState(
+                for: characteristic,
+                isNotifying: isNotifying,
+                error: nil
+            )
         }
     }
 
@@ -749,12 +776,12 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
         record(.enableNotifications(characteristic.characteristic), request: true)
         switch notificationResponse {
         case .confirm:
-            respond { $0.didUpdateNotificationState(for: characteristic, error: nil) }
+            respond { $0.didUpdateNotificationState(for: characteristic, isNotifying: true, error: nil) }
         case .silent:
             break
         case let .error(message):
             let error = Self.error(message)
-            respond { $0.didUpdateNotificationState(for: characteristic, error: error) }
+            respond { $0.didUpdateNotificationState(for: characteristic, isNotifying: false, error: error) }
         }
         return true
     }

@@ -127,7 +127,11 @@ final class DNACoreBluetoothPeripheral: NSObject, CBPeripheralDelegate, DNAPerip
         error: (any Error)?
     ) {
         guard peripheral === self.peripheral, let id = Self.id(for: characteristic) else { return }
-        driver?.didUpdateNotificationState(for: id, error: error)
+        driver?.didUpdateNotificationState(
+            for: id,
+            isNotifying: characteristic.isNotifying,
+            error: error
+        )
     }
 
     func peripheral(
