@@ -59,6 +59,8 @@ public final class DNASensorSession {
     private var lastDetachedPeripheralID: UUID?
     private let samePeripheralReattachDelay: Duration
     private let operationTimeout: Duration
+    /// Marks delegates this session installs, so a reattach can reclaim its own.
+    let ownerID = UUID()
 
     // MARK: - Initialization
 
@@ -89,6 +91,13 @@ public final class DNASensorSession {
     /// The session becomes the peripheral's delegate until `detach()` or the
     /// next `attach`. Device information and battery level are read once after
     /// discovery; readings stream from DNA characteristic notifications.
+    ///
+    /// `isAttached` turns `true` at once. The attach then fails, emitting
+    /// `.attachFailed` followed by `.attachmentChanged(isAttached: false)`, if
+    /// on the callback queue the peripheral is not `.connected`, its delegate
+    /// belongs to someone else (left untouched), or enabling notifications on
+    /// the DNA reading characteristic fails or times out. Missing device
+    /// information or battery level does not fail the attach.
     public func attach(to peripheral: CBPeripheral, callbackQueue: DispatchQueue) {
         // `identifier` is the peripheral's fixed identity, set when CoreBluetooth
         // creates the object; it is the only peripheral property read here.
@@ -102,8 +111,10 @@ public final class DNASensorSession {
     /// Detaches the protocol session from the current peripheral.
     ///
     /// The app-level central manager remains responsible for cancelling the BLE
-    /// link. Session state is cleared immediately; the delegate is released on
-    /// the callback queue, and callbacks already in flight are ignored.
+    /// link. Session state is cleared immediately. On the callback queue the
+    /// session then turns off the notifications it enabled (if the link is
+    /// still up) and clears the delegate if it is still the session's.
+    /// Callbacks already in flight are ignored.
     public func detach() {
         attachTask?.cancel()
         attachTask = nil
@@ -140,11 +151,12 @@ public final class DNASensorSession {
         let newDriver = DNAPeripheralDriver(
             io: io,
             queue: callbackQueue,
+            ownerID: ownerID,
             operationTimeout: operationTimeout,
-            deliver: { [weak self] value in
+            deliver: { [weak self] event in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.receive(value, sessionID: sessionID)
+                        self?.receive(event, sessionID: sessionID)
                     }
                 }
             }
@@ -170,10 +182,31 @@ public final class DNASensorSession {
         }
     }
 
-    /// Applies a value from the driver if it belongs to the current attachment.
-    func receive(_ value: DNACharacteristicValue, sessionID: UUID) {
+    /// Applies a driver event if it belongs to the current attachment.
+    func receive(_ event: DNAPeripheralDriverEvent, sessionID: UUID) {
         guard activeSessionID == sessionID else { return }
-        applyCharacteristicValue(value)
+        switch event {
+        case let .value(value):
+            applyCharacteristicValue(value)
+        case let .failed(error):
+            attachDidFail(error)
+        }
+    }
+
+    /// The driver has already released the peripheral; mirror `detach()`.
+    private func attachDidFail(_ error: DNASensorAttachError) {
+        attachTask?.cancel()
+        attachTask = nil
+        if driver != nil {
+            lastDetachedPeripheralID = attachedPeripheralID
+        }
+        driver = nil
+        attachedPeripheralID = nil
+        activeSessionID = nil
+        emitEvent(.attachFailed(error))
+        setAttachmentState(isAttached: false)
+        latestReading = nil
+        clearCachedMetadata()
     }
 }
 

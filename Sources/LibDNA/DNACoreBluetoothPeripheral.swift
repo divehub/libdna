@@ -13,6 +13,8 @@ final class DNACoreBluetoothPeripheral: NSObject, CBPeripheralDelegate, DNAPerip
     private let peripheral: CBPeripheral
     private let logger = Logger(subsystem: "ai.divehub.libdna", category: "BLE")
     weak var driver: DNAPeripheralDriver?
+    /// The session that installed this object as delegate.
+    private(set) var ownerID: UUID?
 
     init(peripheral: CBPeripheral) {
         self.peripheral = peripheral
@@ -21,15 +23,41 @@ final class DNACoreBluetoothPeripheral: NSObject, CBPeripheralDelegate, DNAPerip
 
     // MARK: - DNAPeripheralIO
 
-    func installDelegate() {
+    func installDelegate(ownerID: UUID) -> DNASensorAttachError? {
+        let delegateOwner: DNADelegateOwner
+        switch peripheral.delegate {
+        case nil:
+            delegateOwner = .none
+        case let previous as DNACoreBluetoothPeripheral:
+            delegateOwner = previous.ownerID.map { .session($0) } ?? .other
+        default:
+            delegateOwner = .other
+        }
+        if let refusal = DNAPeripheralDriver.attachRefusal(
+            isConnected: peripheral.state == .connected,
+            delegateOwner: delegateOwner,
+            ownerID: ownerID
+        ) {
+            return refusal
+        }
+
         logger.info("Attaching DNA session to \(self.peripheral.name ?? "Unknown") (\(self.peripheral.identifier))")
+        self.ownerID = ownerID
         peripheral.delegate = self
+        return nil
     }
 
     func removeDelegate() {
         if peripheral.delegate === self {
             peripheral.delegate = nil
         }
+    }
+
+    func disableNotifications(for characteristic: DNACharacteristicID) {
+        guard peripheral.state == .connected,
+              let characteristic = self.characteristic(characteristic),
+              characteristic.isNotifying else { return }
+        peripheral.setNotifyValue(false, for: characteristic)
     }
 
     func discoverServices(_ serviceUUIDs: [CBUUID]) {

@@ -24,6 +24,19 @@ struct DNACharacteristicValue: @unchecked Sendable, Equatable {
     let data: Data
 }
 
+/// What the driver reports to the main actor.
+enum DNAPeripheralDriverEvent: Sendable, Equatable {
+    case value(DNACharacteristicValue)
+    case failed(DNASensorAttachError)
+}
+
+/// Who currently holds a peripheral's delegate, as seen when attaching.
+enum DNADelegateOwner: Equatable {
+    case none
+    case session(UUID)
+    case other
+}
+
 /// The peripheral operations the protocol driver needs.
 ///
 /// Every requirement is called on the driver's callback queue, and an
@@ -33,8 +46,14 @@ protocol DNAPeripheralIO: AnyObject {
     /// Weak back-reference set by the driver; implementations store it weakly.
     var driver: DNAPeripheralDriver? { get set }
 
-    func installDelegate()
+    /// Checks the attach guards and, if they pass, makes this object the
+    /// peripheral's delegate. Returns the refusal instead, leaving the
+    /// delegate untouched.
+    func installDelegate(ownerID: UUID) -> DNASensorAttachError?
+    /// Clears the delegate only if it is still this object.
     func removeDelegate()
+    /// Turns off notifications during teardown, if the link is still up.
+    func disableNotifications(for characteristic: DNACharacteristicID)
     func discoverServices(_ serviceUUIDs: [CBUUID])
     /// Returns `false` when the service is not known to the peripheral.
     func discoverCharacteristics(_ characteristicUUIDs: [CBUUID]?, forService service: CBUUID) -> Bool
@@ -51,8 +70,10 @@ protocol DNAPeripheralIO: AnyObject {
 /// actor only calls `start()` and `stop()`, which hop onto that queue.
 ///
 /// Requests go out one at a time: the next one is issued when the previous
-/// one completes (its delegate callback arrives) or times out. A response that
-/// arrives after its timeout is still applied.
+/// one completes (its delegate callback arrives) or times out. A metadata read
+/// or discovery that times out is skipped, and a late answer is still applied.
+/// Enabling notifications on the DNA reading characteristic is required: if
+/// it fails or times out, the driver tears down and reports `.failed`.
 final class DNAPeripheralDriver: @unchecked Sendable {
     enum Operation: Equatable {
         case discoverServices
@@ -71,8 +92,9 @@ final class DNAPeripheralDriver: @unchecked Sendable {
 
     let queue: DispatchQueue
     private let io: any DNAPeripheralIO
+    private let ownerID: UUID
     private let operationTimeout: DispatchTimeInterval
-    private let deliver: @Sendable (DNACharacteristicValue) -> Void
+    private let deliver: @Sendable (DNAPeripheralDriverEvent) -> Void
     private let logger = Logger(subsystem: "ai.divehub.libdna", category: "BLE")
 
     // Queue-confined state.
@@ -89,11 +111,13 @@ final class DNAPeripheralDriver: @unchecked Sendable {
     init(
         io: any DNAPeripheralIO,
         queue: DispatchQueue,
+        ownerID: UUID,
         operationTimeout: Duration,
-        deliver: @escaping @Sendable (DNACharacteristicValue) -> Void
+        deliver: @escaping @Sendable (DNAPeripheralDriverEvent) -> Void
     ) {
         self.io = io
         self.queue = queue
+        self.ownerID = ownerID
         self.operationTimeout = operationTimeout.dispatchTimeInterval
         self.deliver = deliver
         io.driver = self
@@ -101,33 +125,57 @@ final class DNAPeripheralDriver: @unchecked Sendable {
 
     // MARK: - Lifecycle (any thread)
 
-    /// Installs the delegate and starts service discovery on the callback queue.
+    /// Claims the peripheral and starts service discovery on the callback queue.
+    ///
+    /// The claim is refused, and reported as `.failed`, if the peripheral is
+    /// not connected or another owner holds its delegate.
     func start() {
         queue.async { [self] in
             assertOnQueue()
             guard !isStarted, !isStopped else { return }
             isStarted = true
-            io.installDelegate()
+            if let refusal = io.installDelegate(ownerID: ownerID) {
+                // Nothing was claimed, so there is nothing to tear down.
+                isStopped = true
+                logger.error("DNA attach refused: \(String(describing: refusal))")
+                deliver(.failed(refusal))
+                return
+            }
             operations.append(.discoverServices)
             pump()
         }
     }
 
-    /// Drops all pending work and releases the delegate on the callback queue.
-    /// Callbacks that arrive afterwards are ignored.
+    /// Turns off notifications this driver enabled, releases the delegate and
+    /// drops all pending work, on the callback queue. Callbacks that arrive
+    /// afterwards are ignored.
     func stop() {
         queue.async { [self] in
-            assertOnQueue()
-            guard !isStopped else { return }
-            isStopped = true
-            operations.removeAll()
-            inFlight = nil
-            awaitingServices = false
-            awaitingCharacteristics.removeAll()
-            pendingReads.removeAll()
-            notifying.removeAll()
-            io.removeDelegate()
+            tearDown()
         }
+    }
+
+    private func tearDown() {
+        assertOnQueue()
+        guard !isStopped else { return }
+        isStopped = true
+        for characteristic in notifying {
+            io.disableNotifications(for: characteristic)
+        }
+        operations.removeAll()
+        inFlight = nil
+        awaitingServices = false
+        awaitingCharacteristics.removeAll()
+        pendingReads.removeAll()
+        notifying.removeAll()
+        io.removeDelegate()
+    }
+
+    private func fail(_ error: DNASensorAttachError) {
+        guard !isStopped else { return }
+        logger.error("DNA attach failed: \(String(describing: error))")
+        tearDown()
+        deliver(.failed(error))
     }
 
     // MARK: - Peripheral callbacks (callback queue)
@@ -187,11 +235,13 @@ final class DNAPeripheralDriver: @unchecked Sendable {
         error: (any Error)?
     ) {
         assertOnQueue()
-        guard !isStopped else { return }
+        guard !isStopped, notifying.contains(characteristic) else { return }
 
         if let error {
+            // Readings are the point of the session: without them the attach failed.
             notifying.remove(characteristic)
-            logger.error("Enabling DNA notifications failed: \(error.localizedDescription)")
+            fail(.notificationSetupFailed(error.localizedDescription))
+            return
         }
 
         complete { $0 == .enableNotifications(characteristic) }
@@ -208,11 +258,11 @@ final class DNAPeripheralDriver: @unchecked Sendable {
         let wasRequested = pendingReads.remove(characteristic) != nil
         let isExpected = wasRequested || notifying.contains(characteristic)
         if isExpected, error == nil, let data {
-            deliver(DNACharacteristicValue(
+            deliver(.value(DNACharacteristicValue(
                 characteristic: characteristic.characteristic,
                 isDNAService: characteristic.service == DNAUUIDs.dnaSensorService,
                 data: data
-            ))
+            )))
         }
 
         complete { $0 == .read(characteristic) }
@@ -279,7 +329,12 @@ final class DNAPeripheralDriver: @unchecked Sendable {
         case let .enableNotifications(characteristic):
             notifying.insert(characteristic)
             issued = io.enableNotifications(for: characteristic)
-            if !issued { notifying.remove(characteristic) }
+            if !issued {
+                notifying.remove(characteristic)
+                inFlight = nil
+                fail(.notificationSetupFailed("DNA reading characteristic is missing"))
+                return
+            }
 
         case let .read(characteristic):
             pendingReads.insert(characteristic)
@@ -300,6 +355,11 @@ final class DNAPeripheralDriver: @unchecked Sendable {
     private func operationTimedOut(generation: UInt64) {
         assertOnQueue()
         guard !isStopped, let inFlight, inFlight.generation == generation else { return }
+        if case .enableNotifications = inFlight.operation {
+            fail(.notificationSetupTimedOut)
+            return
+        }
+        // Optional discovery and metadata reads: skip and keep going.
         logger.warning("DNA BLE request timed out: \(String(describing: inFlight.operation))")
         self.inFlight = nil
         pump()
@@ -309,6 +369,28 @@ final class DNAPeripheralDriver: @unchecked Sendable {
         #if DEBUG
         dispatchPrecondition(condition: .onQueue(queue))
         #endif
+    }
+}
+
+extension DNAPeripheralDriver {
+    /// The attach guards, checked on the callback queue before claiming.
+    ///
+    /// A delegate left by this same session (a reattach whose teardown has not
+    /// run yet) does not block the claim; any other delegate does.
+    static func attachRefusal(
+        isConnected: Bool,
+        delegateOwner: DNADelegateOwner,
+        ownerID: UUID
+    ) -> DNASensorAttachError? {
+        guard isConnected else { return .peripheralNotConnected }
+        switch delegateOwner {
+        case .none:
+            return nil
+        case let .session(owner) where owner == ownerID:
+            return nil
+        case .session, .other:
+            return .peripheralDelegateInUse
+        }
     }
 }
 

@@ -66,6 +66,206 @@ final class DNASensorSessionTests: XCTestCase {
         let gotBattery = await waitUntil { session.deviceStatus.batteryLevel == 77 }
         XCTAssertTrue(gotBattery)
         XCTAssertEqual(session.deviceStatus.deviceInfo, DNADeviceInfo())
+        // Missing metadata is not an attach failure.
+        XCTAssertTrue(session.isAttached)
+        XCTAssertTrue(fake.isDelegateInstalled)
+    }
+
+    func testTimedOutMetadataReadDoesNotFailAttachAndLateAnswerIsApplied() async {
+        let session = makeSession(operationTimeout: .milliseconds(50))
+        let fake = FakePeripheral(queue: queue)
+        fake.silentReads = [DNAUUIDs.batteryLevel]
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        let gotInfo = await waitUntil {
+            session.deviceStatus.deviceInfo == FakePeripheral.expectedDeviceInfo
+                && fake.calls.contains(.read(DNAUUIDs.batteryLevel))
+        }
+        XCTAssertTrue(gotInfo)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(session.isAttached)
+        XCTAssertNil(session.deviceStatus.batteryLevel)
+
+        fake.push(FakePeripheral.batteryID, data: Data([42]))
+        let lateBattery = await waitUntil { session.deviceStatus.batteryLevel == 42 }
+        XCTAssertTrue(lateBattery)
+    }
+
+    // MARK: - Attach failures
+
+    func testNotificationTimeoutFailsAttachAndReleasesPeripheral() async throws {
+        let session = makeSession(operationTimeout: .milliseconds(50))
+        let fake = FakePeripheral(queue: queue)
+        fake.notificationResponse = .silent
+        let recorder = EventRecorder(session.events)
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        XCTAssertTrue(session.isAttached)
+
+        let failed = await waitUntil { !session.isAttached && !fake.isDelegateInstalled }
+        XCTAssertTrue(failed)
+        try await assertFailureEvents(recorder, error: .notificationSetupTimedOut)
+        let calls = fake.calls
+        XCTAssertEqual(Array(calls.suffix(2)), [
+            .disableNotifications(FakePeripheral.measurement),
+            .removeDelegate,
+        ])
+
+        // A late confirmation or reading cannot revive the failed attachment.
+        fake.answerNotificationState(FakePeripheral.measurementID)
+        fake.push(FakePeripheral.measurementID, data: FakePeripheral.readingData)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(session.isAttached)
+        XCTAssertNil(session.latestReading)
+    }
+
+    func testNotificationErrorFailsAttach() async throws {
+        let session = makeSession()
+        let fake = FakePeripheral(queue: queue)
+        fake.notificationResponse = .error("Insufficient authentication")
+        let recorder = EventRecorder(session.events)
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+        let failed = await waitUntil { !session.isAttached && !fake.isDelegateInstalled }
+        XCTAssertTrue(failed)
+        try await assertFailureEvents(
+            recorder,
+            error: .notificationSetupFailed("Insufficient authentication")
+        )
+        // Notifications never came on, so there is nothing to turn off.
+        XCTAssertFalse(fake.calls.contains(.disableNotifications(FakePeripheral.measurement)))
+        XCTAssertEqual(session.deviceStatus, .empty)
+    }
+
+    func testAttachIsRefusedWhenPeripheralIsNotConnected() async throws {
+        let session = makeSession()
+        let fake = FakePeripheral(queue: queue)
+        fake.isConnected = false
+        let recorder = EventRecorder(session.events)
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+        let refused = await waitUntil { !session.isAttached }
+        XCTAssertTrue(refused)
+        try await assertFailureEvents(recorder, error: .peripheralNotConnected)
+        XCTAssertEqual(fake.calls, [.installDelegate])
+        XCTAssertEqual(fake.delegateOwner, DNADelegateOwner.none)
+    }
+
+    func testAttachIsRefusedWithoutTouchingAForeignDelegate() async throws {
+        for foreignOwner in [DNADelegateOwner.other, .session(UUID())] {
+            let session = makeSession()
+            let fake = FakePeripheral(queue: queue)
+            fake.delegateOwner = foreignOwner
+            let recorder = EventRecorder(session.events)
+
+            session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+            let refused = await waitUntil { !session.isAttached }
+            XCTAssertTrue(refused)
+            try await assertFailureEvents(recorder, error: .peripheralDelegateInUse)
+            XCTAssertEqual(fake.calls, [.installDelegate])
+            XCTAssertEqual(fake.delegateOwner, foreignOwner)
+
+            // The app's own detach afterwards must not touch it either.
+            session.detach()
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(fake.delegateOwner, foreignOwner)
+        }
+    }
+
+    func testAttachReclaimsThisSessionsOwnPreviousDelegate() async {
+        let session = makeSession()
+        let fake = FakePeripheral(queue: queue)
+        fake.delegateOwner = .session(session.ownerID)
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+        let ready = await waitUntil { session.deviceStatus.batteryLevel == 77 }
+        XCTAssertTrue(ready)
+        XCTAssertTrue(session.isAttached)
+        XCTAssertTrue(fake.isDelegateInstalled)
+    }
+
+    func testAttachRefusalRules() {
+        let owner = UUID()
+        XCTAssertNil(DNAPeripheralDriver.attachRefusal(
+            isConnected: true, delegateOwner: .none, ownerID: owner))
+        XCTAssertNil(DNAPeripheralDriver.attachRefusal(
+            isConnected: true, delegateOwner: .session(owner), ownerID: owner))
+        XCTAssertEqual(DNAPeripheralDriver.attachRefusal(
+            isConnected: true, delegateOwner: .session(UUID()), ownerID: owner),
+            .peripheralDelegateInUse)
+        XCTAssertEqual(DNAPeripheralDriver.attachRefusal(
+            isConnected: true, delegateOwner: .other, ownerID: owner),
+            .peripheralDelegateInUse)
+        XCTAssertEqual(DNAPeripheralDriver.attachRefusal(
+            isConnected: false, delegateOwner: .none, ownerID: owner),
+            .peripheralNotConnected)
+    }
+
+    private func assertFailureEvents(
+        _ recorder: EventRecorder,
+        error: DNASensorAttachError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let expected: [DNASensorEvent] = [
+            .attachmentChanged(isAttached: true),
+            .attachFailed(error),
+            .attachmentChanged(isAttached: false),
+        ]
+        _ = await waitUntil {
+            recorder.events.filter { if case .deviceStatusChanged = $0 { false } else { true } }.count >= 3
+        }
+        let lifecycle = recorder.events.filter {
+            if case .deviceStatusChanged = $0 { return false }
+            return true
+        }
+        XCTAssertEqual(lifecycle, expected, file: file, line: line)
+    }
+
+    // MARK: - Teardown
+
+    func testDetachDisablesNotificationsThenClearsOwnDelegate() async {
+        let session = makeSession()
+        let fake = FakePeripheral(queue: queue)
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        let ready = await waitUntil {
+            session.deviceStatus.batteryLevel == 77
+                && fake.calls.contains(.enableNotifications(FakePeripheral.measurement))
+        }
+        XCTAssertTrue(ready)
+
+        session.detach()
+
+        let tornDown = await waitUntil { fake.calls.last == .removeDelegate }
+        XCTAssertTrue(tornDown)
+        XCTAssertEqual(Array(fake.calls.suffix(2)), [
+            .disableNotifications(FakePeripheral.measurement),
+            .removeDelegate,
+        ])
+        XCTAssertEqual(fake.delegateOwner, DNADelegateOwner.none)
+        XCTAssertEqual(fake.offQueueCalls, 0)
+    }
+
+    func testDetachLeavesADelegateThatIsNoLongerOurs() async {
+        let session = makeSession()
+        let fake = FakePeripheral(queue: queue)
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        let ready = await waitUntil {
+            session.deviceStatus.batteryLevel == 77
+                && fake.calls.contains(.enableNotifications(FakePeripheral.measurement))
+        }
+        XCTAssertTrue(ready)
+        fake.replaceDelegateWithForeignOwner()
+
+        session.detach()
+
+        let tornDown = await waitUntil { fake.calls.last == .removeDelegate }
+        XCTAssertTrue(tornDown)
+        XCTAssertEqual(fake.delegateOwner, .other)
     }
 
     // MARK: - Lifecycle
@@ -135,13 +335,15 @@ final class DNASensorSessionTests: XCTestCase {
         XCTAssertEqual(session.deviceStatus, .empty)
 
         session.receive(
-            DNACharacteristicValue(
+            .value(DNACharacteristicValue(
                 characteristic: DNAUUIDs.batteryLevel,
                 isDNAService: false,
                 data: Data([5])
-            ),
+            )),
             sessionID: UUID()
         )
+        session.receive(.failed(.notificationSetupTimedOut), sessionID: UUID())
+        XCTAssertTrue(session.isAttached)
         XCTAssertEqual(session.deviceStatus, .empty)
     }
 
@@ -251,7 +453,14 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
         case discoverServices
         case discoverCharacteristics(CBUUID)
         case enableNotifications(CBUUID)
+        case disableNotifications(CBUUID)
         case read(CBUUID)
+    }
+
+    enum NotificationResponse {
+        case confirm
+        case silent
+        case error(String)
     }
 
     static var measurement: CBUUID { CBUUID(string: "0bcb0002-0be0-4c5a-8f2b-ccb9e8cdbb1f") }
@@ -311,10 +520,14 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     private var _outstanding = 0
     private var _maxOutstanding = 0
     private var _isDelegateInstalled = false
+    private var _isConnected = true
+    private var _delegateOwner = DNADelegateOwner.none
 
     weak var driver: DNAPeripheralDriver?
     var respondsAutomatically = true
     var silentCharacteristicDiscovery: Set<CBUUID> = []
+    var silentReads: Set<CBUUID> = []
+    var notificationResponse = NotificationResponse.confirm
 
     init(queue: DispatchQueue) {
         self.queue = queue
@@ -325,6 +538,32 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     var offQueueCalls: Int { lock.withLock { _offQueueCalls } }
     var maxOutstanding: Int { lock.withLock { _maxOutstanding } }
     var isDelegateInstalled: Bool { lock.withLock { _isDelegateInstalled } }
+    var isConnected: Bool {
+        get { lock.withLock { _isConnected } }
+        set { lock.withLock { _isConnected = newValue } }
+    }
+    /// Who holds the simulated `peripheral.delegate`.
+    var delegateOwner: DNADelegateOwner {
+        get { lock.withLock { _delegateOwner } }
+        set { lock.withLock { _delegateOwner = newValue } }
+    }
+
+    /// Simulates the app or another library taking over the delegate.
+    func replaceDelegateWithForeignOwner() {
+        queue.sync {
+            lock.withLock {
+                _delegateOwner = .other
+                _isDelegateInstalled = false
+            }
+        }
+    }
+
+    /// Delivers a notification-state callback as if CoreBluetooth had queued it.
+    func answerNotificationState(_ characteristic: DNACharacteristicID) {
+        queue.async { [self] in
+            driver?.didUpdateNotificationState(for: characteristic, error: nil)
+        }
+    }
 
     /// Delivers a value callback as if CoreBluetooth had already queued it.
     func push(_ characteristic: DNACharacteristicID, data: Data) {
@@ -335,12 +574,32 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
 
     // MARK: DNAPeripheralIO
 
-    func installDelegate() {
-        record(.installDelegate) { $0._isDelegateInstalled = true }
+    func installDelegate(ownerID: UUID) -> DNASensorAttachError? {
+        var refusal: DNASensorAttachError?
+        record(.installDelegate) { fake in
+            refusal = DNAPeripheralDriver.attachRefusal(
+                isConnected: fake._isConnected,
+                delegateOwner: fake._delegateOwner,
+                ownerID: ownerID
+            )
+            guard refusal == nil else { return }
+            fake._delegateOwner = .session(ownerID)
+            fake._isDelegateInstalled = true
+        }
+        return refusal
     }
 
     func removeDelegate() {
-        record(.removeDelegate) { $0._isDelegateInstalled = false }
+        // Like `peripheral.delegate === self`: only clear it if still ours.
+        record(.removeDelegate) { fake in
+            guard fake._isDelegateInstalled else { return }
+            fake._isDelegateInstalled = false
+            fake._delegateOwner = .none
+        }
+    }
+
+    func disableNotifications(for characteristic: DNACharacteristicID) {
+        record(.disableNotifications(characteristic.characteristic))
     }
 
     func discoverServices(_ serviceUUIDs: [CBUUID]) {
@@ -364,12 +623,25 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
 
     func enableNotifications(for characteristic: DNACharacteristicID) -> Bool {
         record(.enableNotifications(characteristic.characteristic), request: true)
-        respond { $0.didUpdateNotificationState(for: characteristic, error: nil) }
+        switch notificationResponse {
+        case .confirm:
+            respond { $0.didUpdateNotificationState(for: characteristic, error: nil) }
+        case .silent:
+            break
+        case let .error(message):
+            let error = NSError(
+                domain: CBATTErrorDomain,
+                code: CBATTError.insufficientAuthentication.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+            respond { $0.didUpdateNotificationState(for: characteristic, error: error) }
+        }
         return true
     }
 
     func readValue(for characteristic: DNACharacteristicID) -> Bool {
         record(.read(characteristic.characteristic), request: true)
+        guard !silentReads.contains(characteristic.characteristic) else { return true }
         respond { driver in
             driver.didUpdateValue(
                 for: characteristic,

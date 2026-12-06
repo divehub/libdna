@@ -61,6 +61,8 @@ class OxygenMonitor {
 
 `callbackQueue` must be the queue passed to `CBCentralManager(delegate:queue:)` (use `.main` if you passed `nil`). CoreBluetooth delivers the peripheral's delegate callbacks there, and the session makes every `CBPeripheral`, `CBService` and `CBCharacteristic` call on it. Readings, device status and events are published on the main actor. Call `session.detach()` when the link drops; cancelling the connection stays with the app.
 
+If the peripheral is not connected, already has someone else's delegate, or will not enable notifications on the DNA reading characteristic, the attach fails: `events` yields `.attachFailed(DNASensorAttachError)` followed by `.attachmentChanged(isAttached: false)`, and the session releases the peripheral. Missing device information or battery level does not fail the attach.
+
 ### Calibration
 
 The library provides raw sensor voltage. To get a Percentage Oxygen (PO2) reading, you must calibrate against a known source (e.g., Air at 21%).
