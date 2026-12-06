@@ -52,7 +52,10 @@ protocol DNAPeripheralIO: AnyObject {
     func installDelegate(ownerID: UUID) -> DNASensorAttachError?
     /// Clears the delegate only if it is still this object.
     func removeDelegate()
-    /// Turns off notifications during teardown, if the link is still up.
+    /// Turns off notifications this driver requested, during teardown, if the
+    /// link is still up and this object is still the delegate (see
+    /// `DNAPeripheralDriver.shouldDisableNotifications`). Called before
+    /// `removeDelegate()`.
     func disableNotifications(for characteristic: DNACharacteristicID)
     func discoverServices(_ serviceUUIDs: [CBUUID])
     /// Returns `false` when the service is not known to the peripheral.
@@ -424,6 +427,18 @@ extension DNAPeripheralDriver {
         case .session, .other:
             return .peripheralDelegateInUse
         }
+    }
+}
+
+extension DNAPeripheralDriver {
+    /// Whether teardown may turn off a notification this driver requested.
+    ///
+    /// Deliberately ignores `isNotifying`: an enable still in flight would
+    /// otherwise land after teardown and leave notifications on. A delegate
+    /// that is no longer ours means another owner took the peripheral over and
+    /// may rely on those notifications, so they are left alone.
+    static func shouldDisableNotifications(isConnected: Bool, isOurDelegate: Bool) -> Bool {
+        isConnected && isOurDelegate
     }
 }
 

@@ -54,9 +54,12 @@ final class DNACoreBluetoothPeripheral: NSObject, CBPeripheralDelegate, DNAPerip
     }
 
     func disableNotifications(for characteristic: DNACharacteristicID) {
-        guard peripheral.state == .connected,
-              let characteristic = self.characteristic(characteristic),
-              characteristic.isNotifying else { return }
+        guard DNAPeripheralDriver.shouldDisableNotifications(
+            isConnected: peripheral.state == .connected,
+            isOurDelegate: peripheral.delegate === self
+        ), let characteristic = self.characteristic(characteristic) else { return }
+        // Not gated on `isNotifying`: an enable may still be pending, and
+        // CoreBluetooth runs this disable after it, so it cannot stay on.
         peripheral.setNotifyValue(false, for: characteristic)
     }
 

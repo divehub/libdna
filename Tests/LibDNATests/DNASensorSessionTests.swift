@@ -299,6 +299,7 @@ final class DNASensorSessionTests: XCTestCase {
             .disableNotifications(FakePeripheral.measurement),
             .removeDelegate,
         ])
+        XCTAssertEqual(fake.disabledNotifications, [FakePeripheral.measurement])
         XCTAssertEqual(fake.delegateOwner, DNADelegateOwner.none)
         XCTAssertEqual(fake.offQueueCalls, 0)
     }
@@ -319,6 +320,31 @@ final class DNASensorSessionTests: XCTestCase {
         let tornDown = await waitUntil { fake.calls.last == .removeDelegate }
         XCTAssertTrue(tornDown)
         XCTAssertEqual(fake.delegateOwner, .other)
+        // The new owner may rely on these notifications.
+        XCTAssertEqual(fake.disabledNotifications, [])
+    }
+
+    func testTeardownDisablesAnEnableThatIsStillPending() async {
+        // The notification timeout fires while the enable is unanswered,
+        // so `isNotifying` is still false; it must be turned off anyway.
+        let session = makeSession(operationTimeout: .milliseconds(50))
+        let fake = FakePeripheral(queue: queue)
+        fake.notificationResponse = .silent
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+        let failed = await waitUntil { !session.isAttached && !fake.isDelegateInstalled }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(fake.disabledNotifications, [FakePeripheral.measurement])
+    }
+
+    func testTeardownNotificationRules() {
+        XCTAssertTrue(DNAPeripheralDriver.shouldDisableNotifications(
+            isConnected: true, isOurDelegate: true))
+        XCTAssertFalse(DNAPeripheralDriver.shouldDisableNotifications(
+            isConnected: true, isOurDelegate: false))
+        XCTAssertFalse(DNAPeripheralDriver.shouldDisableNotifications(
+            isConnected: false, isOurDelegate: true))
     }
 
     // MARK: - Lifecycle
@@ -575,6 +601,7 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     private var _isDelegateInstalled = false
     private var _isConnected = true
     private var _delegateOwner = DNADelegateOwner.none
+    private var _disabledNotifications: [CBUUID] = []
 
     weak var driver: DNAPeripheralDriver?
     var respondsAutomatically = true
@@ -596,6 +623,8 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     var offQueueCalls: Int { lock.withLock { _offQueueCalls } }
     var maxOutstanding: Int { lock.withLock { _maxOutstanding } }
     var isDelegateInstalled: Bool { lock.withLock { _isDelegateInstalled } }
+    /// Notifications teardown actually turned off (`setNotifyValue(false)`).
+    var disabledNotifications: [CBUUID] { lock.withLock { _disabledNotifications } }
     var isConnected: Bool {
         get { lock.withLock { _isConnected } }
         set { lock.withLock { _isConnected = newValue } }
@@ -657,7 +686,13 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     }
 
     func disableNotifications(for characteristic: DNACharacteristicID) {
-        record(.disableNotifications(characteristic.characteristic))
+        record(.disableNotifications(characteristic.characteristic)) { fake in
+            guard DNAPeripheralDriver.shouldDisableNotifications(
+                isConnected: fake._isConnected,
+                isOurDelegate: fake._isDelegateInstalled
+            ) else { return }
+            fake._disabledNotifications.append(characteristic.characteristic)
+        }
     }
 
     func discoverServices(_ serviceUUIDs: [CBUUID]) {
