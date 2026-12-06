@@ -52,7 +52,9 @@ public final class DNASensorSession {
 
     private var readingContinuations: [UUID: AsyncStream<DNASensorReading>.Continuation] = [:]
     private var eventContinuations: [UUID: AsyncStream<DNASensorEvent>.Continuation] = [:]
-    private var driver: DNAPeripheralDriver?
+    // Written only on the main actor; `nonisolated(unsafe)` so `deinit`, which
+    // runs once no other reference exists, can stop it.
+    @ObservationIgnored private nonisolated(unsafe) var driver: DNAPeripheralDriver?
     private var attachedPeripheralID: UUID?
     private var activeSessionID: UUID?
     private var attachTask: Task<Void, Never>?
@@ -76,6 +78,13 @@ public final class DNASensorSession {
         self.operationTimeout = operationTimeout
     }
 
+    /// Releases the peripheral if the session goes away while attached:
+    /// notifications off and the delegate cleared, on the callback queue.
+    /// A pending reattach delay ends on its own, since it holds `self` weakly.
+    deinit {
+        driver?.stop()
+    }
+
     // MARK: - Public API
 
     /// Attaches the DNA protocol session to an already-connected peripheral.
@@ -87,6 +96,9 @@ public final class DNASensorSession {
     ///     delegate callbacks. Pass `.main` for a central created with a `nil`
     ///     queue. Every `CBPeripheral`, `CBService` and `CBCharacteristic`
     ///     call and property read the session makes happens on this queue.
+    ///     Always pass the same queue for the same peripheral: it must be the
+    ///     one CoreBluetooth calls back on, and nothing detects a mismatch in
+    ///     release builds.
     ///
     /// The session becomes the peripheral's delegate until `detach()` or the
     /// next `attach`. Device information and battery level are read once after

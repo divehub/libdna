@@ -324,6 +324,26 @@ final class DNASensorSessionTests: XCTestCase {
         XCTAssertEqual(fake.disabledNotifications, [])
     }
 
+    func testDeallocatingAnAttachedSessionReleasesThePeripheral() async {
+        let fake = FakePeripheral(queue: queue)
+        var session: DNASensorSession? = makeSession()
+        weak let weakSession = session
+        session?.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+        let ready = await waitUntil {
+            fake.calls.contains(.enableNotifications(FakePeripheral.measurement))
+                && session?.deviceStatus.batteryLevel == 77
+        }
+        XCTAssertTrue(ready)
+
+        session = nil
+
+        XCTAssertNil(weakSession, "session leaked")
+        let released = await waitUntil { fake.calls.last == .removeDelegate }
+        XCTAssertTrue(released)
+        XCTAssertEqual(fake.disabledNotifications, [FakePeripheral.measurement])
+        XCTAssertEqual(fake.delegateOwner, DNADelegateOwner.none)
+    }
+
     func testTeardownDisablesAnEnableThatIsStillPending() async {
         // The notification timeout fires while the enable is unanswered,
         // so `isNotifying` is still false; it must be turned off anyway.
