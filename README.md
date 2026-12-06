@@ -14,7 +14,7 @@
 
 ## Requirements
 
-- iOS 15.0+ / macOS 12.0+
+- iOS 17.0+ / macOS 15.0+
 - Swift 5.10+ (Swift 6 ready)
 - Bluetooth Low Energy (BLE) hardware
 
@@ -40,12 +40,15 @@ import LibDNA
 
 @MainActor
 class OxygenMonitor {
+    // The queue the app's CBCentralManager was created with.
+    private let bluetoothQueue = DispatchQueue(label: "com.example.bluetooth")
     private let session = DNASensorSession()
 
     func didConnectDNADevice(_ peripheral: CBPeripheral) {
         // The app owns CBCentralManager scanning and link connection.
-        // LibDNA owns the DNA protocol once the peripheral is connected.
-        session.attach(to: peripheral)
+        // LibDNA owns the DNA protocol once the peripheral is connected,
+        // and does all peripheral work on the central's callback queue.
+        session.attach(to: peripheral, callbackQueue: bluetoothQueue)
 
         Task {
             for await reading in session.readings {
@@ -55,6 +58,8 @@ class OxygenMonitor {
     }
 }
 ```
+
+`callbackQueue` must be the queue passed to `CBCentralManager(delegate:queue:)` (use `.main` if you passed `nil`). CoreBluetooth delivers the peripheral's delegate callbacks there, and the session makes every `CBPeripheral`, `CBService` and `CBCharacteristic` call on it. Readings, device status and events are published on the main actor. Call `session.detach()` when the link drops; cancelling the connection stays with the app.
 
 ### Calibration
 
@@ -81,7 +86,7 @@ swift run DNAClient
 
 ## Architecture
 
-- **`DNASensorSession`**: The DNA protocol session for an already-connected `CBPeripheral`.
+- **`DNASensorSession`**: The `@MainActor` DNA protocol session for an already-connected `CBPeripheral`. Its GATT work runs on the central manager's callback queue, one request at a time.
 - **`DNASensorReading`**: Immutable struct representing a single data packet.
 - **`DNADeviceStatus` / `DNADeviceInfo`**: Cached metadata and battery status read after attach.
 - **`DNASensorEvent`**: Attachment and device-status updates for app bridges.

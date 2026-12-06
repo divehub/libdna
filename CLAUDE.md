@@ -13,9 +13,10 @@
 - **`@MainActor`**: `DNASensorSession` is isolated to the Main Actor. This greatly simplifies state management for UI-driven apps (Common case for iOS/macOS).
 - **`Sendable`**: All data models (`DNASensorReading`, `DNADeviceInfo`, `DNADeviceStatus`) are `Sendable`.
 - **CoreBluetooth Isolation**:
-    - `CBPeripheral` delegate callbacks are `nonisolated`.
-    - We use `Twostraws/UnsafeTransfer` pattern (or similar) to carefully move `CBPeripheral`, `CBService`, and `CBUUID` objects back to the `@MainActor` domain within `Task { @MainActor in ... }` blocks.
-    - **Reasoning**: CoreBluetooth objects are not marked `Sendable` by Apple yet (as of Xcode 16/Swift 6), but we know they are safe if handled correctly.
+    - `attach(to:callbackQueue:)` takes the serial queue the app's `CBCentralManager` was created with. Every `CBPeripheral`, `CBService` and `CBCharacteristic` call and property read happens on that queue, because CoreBluetooth delivers the peripheral's delegate callbacks there.
+    - `DNAPeripheralDriver` holds all protocol state, confined to that queue (checked with `dispatchPrecondition` in debug builds). Delegate callbacks enter it synchronously; `DNACoreBluetoothPeripheral` copies CoreBluetooth objects into plain values (`DNACharacteristicID`, properties, `Data`) before they reach the driver.
+    - Only `DNACharacteristicValue` (UUID, flag, `Data`) crosses to the main actor, via `DispatchQueue.main.async`, tagged with the attachment's session ID. The session drops values whose ID is no longer current.
+    - The driver is a queue-confined class rather than an actor on a `DispatchSerialQueue` executor: `assumeIsolated` from a plain dispatch block needs `checkIsolated` runtime support that iOS 17 does not have.
 
 ### 2. Async/Await And Observation
 - The library uses Swift Observation plus async streams.
@@ -23,7 +24,9 @@
 - **Async/Await**: Used for the stream of sensor readings (`readings: AsyncStream<DNASensorReading>`) because it feels more modern and natural for handling a "stream of events".
 
 ### 3. File Structure
-- **`DNASensorSession.swift`**: The DNA protocol session. It attaches to an already-connected `CBPeripheral`, then handles service discovery and notification setup.
+- **`DNASensorSession.swift`**: The `@MainActor` session surface: attach/detach lifecycle, session tokens, the same-peripheral reattach delay, and UI-facing state and streams.
+- **`DNAPeripheralDriver.swift`**: The queue-confined GATT protocol driver (discovery, notifications, one-shot metadata reads) and the `DNAPeripheralIO` seam tests fake.
+- **`DNACoreBluetoothPeripheral.swift`**: `DNAPeripheralIO` over a real `CBPeripheral`; also its `CBPeripheralDelegate`.
 - **`DNASensorData.swift`**: Data models (`DNASensorReading`, `DNADeviceInfo`, `DNASimulatedDevice`) and byte parsing logic. Parsing is done safely with bit-shifting.
 - **`DNASensorEvent.swift`**: Public session events and cached device status snapshots.
 - **`DNAUUIDs.swift`**: Public scan UUIDs via `DNASensorAdvertisement`; internal service/characteristic UUIDs stay hidden.
@@ -37,12 +40,13 @@ The sensor sends 8 bytes of data:
 - Bytes 6-7: Pressure (UInt16 LE) -> divide by 10.0 for hPa.
 
 ### BLE Stability
-- A **200ms delay** (`Task.sleep`) is inserted between `readValue` and `setNotifyValue` calls during the discovery phase.
+- The driver issues **one GATT request at a time** (`discoverCharacteristics`, `setNotifyValue`, `readValue`): the next goes out when the previous one's delegate callback arrives, or after a 3 s timeout. A late answer is still applied.
 - **Reason**: The Divesoft DNA sensor's BLE stack can get overwhelmed if multiple requests are fired instantly, causing it to disconnect or ignore commands.
+- Reattaching to the **same** peripheral waits 500 ms before talking to it again; `detach()` or another `attach` cancels that wait.
 
 ## Common Pitfalls
 
-- **Scanner ownership**: apps or demos own `CBCentralManager` scanning, connection, disconnect, and Bluetooth authorization/state handling. `DNASensorSession.attach(to:)` expects an already-connected peripheral.
+- **Scanner ownership**: apps or demos own `CBCentralManager` scanning, connection, disconnect, and Bluetooth authorization/state handling. `DNASensorSession.attach(to:callbackQueue:)` expects an already-connected peripheral and the central manager's own callback queue (`.main` if the central was created with a `nil` queue).
 - **"N/A" Device Info**: `DNAClient` uses a debounce logic because device info characteristics arrive asynchronously and potentially out of order.
 - **Permissions**: Code running on macOS needs `Privacy - Bluetooth Always Usage Description` in `Info.plist` (app) or terminal permissions (CLI).
 

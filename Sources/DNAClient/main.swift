@@ -24,7 +24,8 @@ final class CalibrationState {
 
 @MainActor
 private final class CLIBluetoothScanner: NSObject {
-    private let queue = DispatchQueue(label: "ai.divehub.libdna.cli.bluetooth", qos: .userInitiated)
+    /// The central manager's callback queue; the DNA session runs peripheral work here.
+    let queue = DispatchQueue(label: "ai.divehub.libdna.cli.bluetooth", qos: .userInitiated)
     private var centralManager: CBCentralManager!
     private var scanContinuation: CheckedContinuation<CLIDiscoveredDevice?, Never>?
     private var connectContinuation: CheckedContinuation<Bool, Never>?
@@ -244,7 +245,7 @@ struct DNAClient {
             print("\nFailed to connect.")
             return
         }
-        dnaManager.attach(to: foundDevice.peripheral)
+        dnaManager.attach(to: foundDevice.peripheral, callbackQueue: scanner.queue)
 
         print("Connected!")
 
