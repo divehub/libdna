@@ -22,6 +22,9 @@ public enum DNASensorAttachError: Error, Sendable, Equatable {
     /// The peripheral already had a delegate that is not this session's.
     /// The session left that delegate in place.
     case peripheralDelegateInUse
+    /// Discovery did not find the DNA service or a notifying reading
+    /// characteristic in it: discovery failed, timed out, or it is absent.
+    case readingCharacteristicNotFound
     /// The DNA reading characteristic did not confirm notifications in time.
     case notificationSetupTimedOut
     /// Enabling notifications on the DNA reading characteristic failed.

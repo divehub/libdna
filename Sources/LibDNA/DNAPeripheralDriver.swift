@@ -72,8 +72,10 @@ protocol DNAPeripheralIO: AnyObject {
 /// Requests go out one at a time: the next one is issued when the previous
 /// one completes (its delegate callback arrives) or times out. A metadata read
 /// or discovery that times out is skipped, and a late answer is still applied.
-/// Enabling notifications on the DNA reading characteristic is required: if
-/// it fails or times out, the driver tears down and reports `.failed`.
+/// Finding the DNA reading characteristic and enabling its notifications is
+/// required: if the DNA service or a notifying characteristic in it is not
+/// found (error, timeout or absent), or enabling notifications fails or times
+/// out, the driver tears down and reports `.failed`.
 final class DNAPeripheralDriver: @unchecked Sendable {
     enum Operation: Equatable {
         case discoverServices
@@ -187,19 +189,25 @@ final class DNAPeripheralDriver: @unchecked Sendable {
 
         if let error {
             logger.error("DNA service discovery failed: \(error.localizedDescription)")
-        } else {
-            for service in services {
-                switch service {
-                case DNAUUIDs.dnaSensorService, DNAUUIDs.deviceInformationService:
-                    operations.append(.discoverCharacteristics(service: service, uuids: nil))
-                case DNAUUIDs.batteryService:
-                    operations.append(.discoverCharacteristics(
-                        service: service,
-                        uuids: [DNAUUIDs.batteryLevel]
-                    ))
-                default:
-                    break
-                }
+            fail(.readingCharacteristicNotFound)
+            return
+        }
+        guard services.contains(DNAUUIDs.dnaSensorService) else {
+            fail(.readingCharacteristicNotFound)
+            return
+        }
+
+        for service in services {
+            switch service {
+            case DNAUUIDs.dnaSensorService, DNAUUIDs.deviceInformationService:
+                operations.append(.discoverCharacteristics(service: service, uuids: nil))
+            case DNAUUIDs.batteryService:
+                operations.append(.discoverCharacteristics(
+                    service: service,
+                    uuids: [DNAUUIDs.batteryLevel]
+                ))
+            default:
+                break
             }
         }
 
@@ -213,6 +221,15 @@ final class DNAPeripheralDriver: @unchecked Sendable {
     ) {
         assertOnQueue()
         guard !isStopped, awaitingCharacteristics.remove(service) != nil else { return }
+
+        if service == DNAUUIDs.dnaSensorService,
+           error != nil || !characteristics.contains(where: { $0.properties.contains(.notify) }) {
+            if let error {
+                logger.error("DNA characteristic discovery failed: \(error.localizedDescription)")
+            }
+            fail(.readingCharacteristicNotFound)
+            return
+        }
 
         if let error {
             logger.error("DNA characteristic discovery failed for \(service.uuidString): \(error.localizedDescription)")
@@ -324,7 +341,14 @@ final class DNAPeripheralDriver: @unchecked Sendable {
         case let .discoverCharacteristics(service, uuids):
             awaitingCharacteristics.insert(service)
             issued = io.discoverCharacteristics(uuids, forService: service)
-            if !issued { awaitingCharacteristics.remove(service) }
+            if !issued {
+                awaitingCharacteristics.remove(service)
+                if service == DNAUUIDs.dnaSensorService {
+                    inFlight = nil
+                    fail(.readingCharacteristicNotFound)
+                    return
+                }
+            }
 
         case let .enableNotifications(characteristic):
             notifying.insert(characteristic)
@@ -332,7 +356,7 @@ final class DNAPeripheralDriver: @unchecked Sendable {
             if !issued {
                 notifying.remove(characteristic)
                 inFlight = nil
-                fail(.notificationSetupFailed("DNA reading characteristic is missing"))
+                fail(.readingCharacteristicNotFound)
                 return
             }
 
@@ -355,9 +379,18 @@ final class DNAPeripheralDriver: @unchecked Sendable {
     private func operationTimedOut(generation: UInt64) {
         assertOnQueue()
         guard !isStopped, let inFlight, inFlight.generation == generation else { return }
-        if case .enableNotifications = inFlight.operation {
+        switch inFlight.operation {
+        case .enableNotifications:
             fail(.notificationSetupTimedOut)
             return
+        case .discoverServices:
+            fail(.readingCharacteristicNotFound)
+            return
+        case let .discoverCharacteristics(service, _) where service == DNAUUIDs.dnaSensorService:
+            fail(.readingCharacteristicNotFound)
+            return
+        default:
+            break
         }
         // Optional discovery and metadata reads: skip and keep going.
         logger.warning("DNA BLE request timed out: \(String(describing: inFlight.operation))")

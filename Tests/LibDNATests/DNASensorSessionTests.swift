@@ -138,6 +138,59 @@ final class DNASensorSessionTests: XCTestCase {
         XCTAssertEqual(session.deviceStatus, .empty)
     }
 
+    func testAttachFailsWhenDiscoveryNeverFindsTheReadingCharacteristic() async throws {
+        let scenarios: [(String, (FakePeripheral) -> Void)] = [
+            ("service discovery error", { $0.serviceDiscoveryError = "Unlikely error" }),
+            ("service discovery timeout", { $0.silentServiceDiscovery = true }),
+            ("DNA service absent", { $0.omittedServices = [DNAUUIDs.dnaSensorService] }),
+            ("DNA characteristic discovery error", {
+                $0.characteristicDiscoveryErrors = [DNAUUIDs.dnaSensorService: "Unlikely error"]
+            }),
+            ("DNA characteristic discovery timeout", {
+                $0.silentCharacteristicDiscovery = [DNAUUIDs.dnaSensorService]
+            }),
+            ("no notifying DNA characteristic", { $0.measurementProperties = [.read] }),
+        ]
+
+        for (name, configure) in scenarios {
+            let session = makeSession(operationTimeout: .milliseconds(50))
+            let fake = FakePeripheral(queue: queue)
+            configure(fake)
+            let recorder = EventRecorder(session.events)
+
+            session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+            let failed = await waitUntil { !session.isAttached && !fake.isDelegateInstalled }
+            XCTAssertTrue(failed, name)
+            try await assertFailureEvents(recorder, error: .readingCharacteristicNotFound)
+            XCTAssertEqual(fake.calls.last, .removeDelegate, name)
+            XCTAssertFalse(
+                fake.calls.contains(.enableNotifications(FakePeripheral.measurement)),
+                name
+            )
+        }
+    }
+
+    func testMissingOptionalServicesDoNotFailAttach() async {
+        let session = makeSession(operationTimeout: .milliseconds(50))
+        let fake = FakePeripheral(queue: queue)
+        fake.omittedServices = [DNAUUIDs.deviceInformationService]
+        fake.characteristicDiscoveryErrors = [DNAUUIDs.batteryService: "Unlikely error"]
+
+        session.attach(io: fake, peripheralID: UUID(), callbackQueue: queue)
+
+        let notifying = await waitUntil {
+            fake.calls.contains(.enableNotifications(FakePeripheral.measurement))
+        }
+        XCTAssertTrue(notifying)
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(session.isAttached)
+        XCTAssertEqual(session.deviceStatus, .empty)
+        fake.push(FakePeripheral.measurementID, data: FakePeripheral.readingData)
+        let gotReading = await waitUntil { session.latestReading != nil }
+        XCTAssertTrue(gotReading)
+    }
+
     func testAttachIsRefusedWhenPeripheralIsNotConnected() async throws {
         let session = makeSession()
         let fake = FakePeripheral(queue: queue)
@@ -527,6 +580,11 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
     var respondsAutomatically = true
     var silentCharacteristicDiscovery: Set<CBUUID> = []
     var silentReads: Set<CBUUID> = []
+    var silentServiceDiscovery = false
+    var serviceDiscoveryError: String?
+    var omittedServices: Set<CBUUID> = []
+    var characteristicDiscoveryErrors: [CBUUID: String] = [:]
+    var measurementProperties: CBCharacteristicProperties = [.notify]
     var notificationResponse = NotificationResponse.confirm
 
     init(queue: DispatchQueue) {
@@ -604,19 +662,30 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
 
     func discoverServices(_ serviceUUIDs: [CBUUID]) {
         record(.discoverServices, request: true)
+        guard !silentServiceDiscovery else { return }
+        let omitted = omittedServices
+        let error = serviceDiscoveryError.map(Self.error)
         respond { driver in
-            let found = Self.gatt.map(\.service).filter(serviceUUIDs.contains)
-            driver.didDiscoverServices(found, error: nil)
+            let found = error != nil ? [] : Self.gatt.map(\.service)
+                .filter { serviceUUIDs.contains($0) && !omitted.contains($0) }
+            driver.didDiscoverServices(found, error: error)
         }
     }
 
     func discoverCharacteristics(_ characteristicUUIDs: [CBUUID]?, forService service: CBUUID) -> Bool {
         record(.discoverCharacteristics(service), request: true)
         guard !silentCharacteristicDiscovery.contains(service) else { return true }
+        let error = characteristicDiscoveryErrors[service].map(Self.error)
+        let measurementProperties = measurementProperties
         respond { driver in
-            let characteristics = (Self.gatt.first { $0.service == service }?.characteristics ?? [])
+            let characteristics = error != nil ? [] : (Self.gatt.first { $0.service == service }?.characteristics ?? [])
                 .filter { characteristicUUIDs?.contains($0.id.characteristic) ?? true }
-            driver.didDiscoverCharacteristics(forService: service, characteristics, error: nil)
+                .map {
+                    $0.id == Self.measurementID
+                        ? DNACharacteristicDescriptor(id: $0.id, properties: measurementProperties)
+                        : $0
+                }
+            driver.didDiscoverCharacteristics(forService: service, characteristics, error: error)
         }
         return true
     }
@@ -629,11 +698,7 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
         case .silent:
             break
         case let .error(message):
-            let error = NSError(
-                domain: CBATTErrorDomain,
-                code: CBATTError.insufficientAuthentication.rawValue,
-                userInfo: [NSLocalizedDescriptionKey: message]
-            )
+            let error = Self.error(message)
             respond { $0.didUpdateNotificationState(for: characteristic, error: error) }
         }
         return true
@@ -650,6 +715,14 @@ final class FakePeripheral: DNAPeripheralIO, @unchecked Sendable {
             )
         }
         return true
+    }
+
+    private static func error(_ message: String) -> NSError {
+        NSError(
+            domain: CBATTErrorDomain,
+            code: CBATTError.insufficientAuthentication.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
     }
 
     private func record(
